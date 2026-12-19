@@ -1,33 +1,33 @@
 OBJS = \
-	bio.o\
-	console.o\
-	exec.o\
-	file.o\
-	fs.o\
-	ide.o\
-	ioapic.o\
-	kalloc.o\
-	kbd.o\
-	lapic.o\
-	log.o\
-	main.o\
-	mp.o\
-	picirq.o\
-	pipe.o\
-	proc.o\
-	rwlock.o\
-	sleeplock.o\
-	spinlock.o\
-	string.o\
-	swtch.o\
-	syscall.o\
-	sysfile.o\
-	sysproc.o\
-	trapasm.o\
-	trap.o\
-	uart.o\
-	vectors.o\
-	vm.o\
+	src/kernel/bio.o\
+	src/kernel/console.o\
+	src/kernel/exec.o\
+	src/kernel/file.o\
+	src/kernel/fs.o\
+	src/kernel/ide.o\
+	src/kernel/ioapic.o\
+	src/kernel/kalloc.o\
+	src/kernel/kbd.o\
+	src/kernel/lapic.o\
+	src/kernel/log.o\
+	src/kernel/main.o\
+	src/kernel/mp.o\
+	src/kernel/picirq.o\
+	src/kernel/pipe.o\
+	src/kernel/proc.o\
+	src/kernel/rwlock/rwlock.o\
+	src/kernel/sleeplock.o\
+	src/kernel/spinlock.o\
+	src/kernel/string.o\
+	src/kernel/swtch.o\
+	src/kernel/syscall.o\
+	src/kernel/sysfile.o\
+	src/kernel/sysproc.o\
+	src/kernel/trapasm.o\
+	src/kernel/trap.o\
+	src/kernel/uart.o\
+	src/kernel/vectors.o\
+	src/kernel/vm.o\
 
 # Cross-compiling (e.g., on Mac OS X)
 # TOOLPREFIX = i386-jos-elf
@@ -76,9 +76,9 @@ AS = $(TOOLPREFIX)gas
 LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
-CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -O2 -Wall -MD -ggdb -m32  -fno-omit-frame-pointer
+CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -O2 -Wall -MD -ggdb -m32  -fno-omit-frame-pointer -Isrc/kernel -Isrc/kernel/rwlock
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
-ASFLAGS = -m32 -gdwarf-2 -Wa,-divide
+ASFLAGS = -m32 -gdwarf-2 -Wa,-divide -Isrc/kernel -Isrc/kernel/rwlock
 # FreeBSD ld wants ``elf_i386_fbsd''
 LDFLAGS += -m $(shell $(LD) -V | grep elf_i386 2>/dev/null | head -n 1)
 
@@ -138,7 +138,7 @@ kernelmemfs: $(MEMFSOBJS) entry.o entryother initcode kernel.ld fs.img
 	$(OBJDUMP) -t kernelmemfs | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > kernelmemfs.sym
 
 tags: $(OBJS) entryother.S _init
-	etags *.S *.c
+	etags src/kernel/*.S src/kernel/*.c src/user/*.S src/user/*.c
 
 vectors.S: vectors.pl
 	./vectors.pl > vectors.S
@@ -166,29 +166,29 @@ mkfs: mkfs.c fs.h
 .PRECIOUS: %.o
 
 UPROGS=\
-	_cat\
-	_echo\
-	_forktest\
-	_grep\
-	_init\
-	_kill\
-	_ln\
-	_ls\
-	_mkdir\
-	_rm\
-	_sh\
-	_stressfs\
-	_usertests\
-	_wc\
-	_zombie\
-	_prioritytest\
-	_rwtest\
-	_rwwritetest\
-	_rwonlywritetest\
-	_ps\
-	_top\
-	_prioritiestress\
-	_rwstress\
+	src/user/_cat\
+	src/user/_echo\
+	src/user/_forktest\
+	src/user/_grep\
+	src/user/_init\
+	src/user/_kill\
+	src/user/_ln\
+	src/user/_ls\
+	src/user/_mkdir\
+	src/user/_rm\
+	src/user/_sh\
+	src/user/_stressfs\
+	src/user/_usertests\
+	src/user/_wc\
+	src/user/_zombie\
+	src/user/_prioritytest\
+	src/user/_rwtest\
+	src/user/_rwwritetest\
+	src/user/_rwonlywritetest\
+	src/user/_ps\
+	src/user/_top\
+	src/user/_prioritiestress\
+	src/user/_rwstress\
 
 fs.img: mkfs README $(UPROGS)
 	./mkfs fs.img README $(UPROGS)

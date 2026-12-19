@@ -1,0 +1,17 @@
+# xv6 build artifacts
+*.o
+*.d
+*.asm
+*.sym
+*.img
+kernel
+kernelmemfs
+bootblock
+bootblockother
+entryother
+initcode
+initcode.out
+mkfs
+xv6memfs.img
+.gdbinit
+tags
