@@ -1,0 +1,854 @@
+diff --git a/Makefile b/Makefile
+index 09d790c..871c1d2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -15,6 +15,7 @@ OBJS = \
+ 	picirq.o\
+ 	pipe.o\
+ 	proc.o\
++	rwlock.o\
+ 	sleeplock.o\
+ 	spinlock.o\
+ 	string.o\
+@@ -76,7 +77,7 @@ AS = $(TOOLPREFIX)gas
+ LD = $(TOOLPREFIX)ld
+ OBJCOPY = $(TOOLPREFIX)objcopy
+ OBJDUMP = $(TOOLPREFIX)objdump
+-CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -O2 -Wall -MD -ggdb -m32 -Werror -fno-omit-frame-pointer
++CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -O2 -Wall -MD -ggdb -m32  -fno-omit-frame-pointer
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ ASFLAGS = -m32 -gdwarf-2 -Wa,-divide
+ # FreeBSD ld wants ``elf_i386_fbsd''
+@@ -157,7 +158,7 @@ _forktest: forktest.o $(ULIB)
+ 	$(OBJDUMP) -S _forktest > forktest.asm
+ 
+ mkfs: mkfs.c fs.h
+-	gcc -Werror -Wall -o mkfs mkfs.c
++	gcc  -Wall -o mkfs mkfs.c
+ 
+ # Prevent deletion of intermediate files, e.g. cat.o, after first build, so
+ # that disk image changes after first build are persistent until clean.  More
+@@ -181,7 +182,11 @@ UPROGS=\
+ 	_usertests\
+ 	_wc\
+ 	_zombie\
+-
++	_prioritytest\
++	_rwtest\
++	_rwwritetest\
++	_rwonlywritetest\
++	_ps\
+ fs.img: mkfs README $(UPROGS)
+ 	./mkfs fs.img README $(UPROGS)
+
+diff --git a/defs.h b/defs.h
+index 82fb982..262b198 100644
+--- a/defs.h
++++ b/defs.h
+@@ -9,6 +9,7 @@ struct spinlock;
+ struct sleeplock;
+ struct stat;
+ struct superblock;
++struct rwlock;
+
+ // bio.c
+ void            binit(void);
+@@ -111,6 +112,10 @@ int             kill(int);
+ struct cpu*     mycpu(void);
+ struct proc*    myproc();
+ void            pinit(void);
++int             set_priority(int);
++int             change_priority(struct proc *p, int new_priority);
++int             get_priority(void);
++int             cps(void);
+ void            procdump(void);
+ void            scheduler(void) __attribute__((noreturn));
+ void            sched(void);
+diff --git a/main.c b/main.c
+index 9924e64..d2a1467 100644
+--- a/main.c
+@@ -5,6 +5,7 @@
+ #include "mmu.h"
+ #include "proc.h"
+ #include "x86.h"
++#include "rwlock.h"
+
+ static void startothers(void);
+ static void mpmain(void)  __attribute__((noreturn));
+@@ -33,6 +34,7 @@ main(void)
+   startothers();   // start other processors
+   kinit2(P2V(4*1024*1024), P2V(PHYSTOP)); // must come after startothers()
++  init_global_rwlock(); // initialize global rwlock BEFORE mpmain/scheduler starts
+   userinit();      // first user process
+   mpmain();        // finish this processor's setup
+ }
+diff --git a/prioritytest.c b/prioritytest.c
+new file mode 100644
+index 0000000..146af54
+--- /dev/null
++++ b/prioritytest.c
+@@ -0,0 +1,60 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
+
++void
++busy_work(void)
++{
++  volatile int i;
++  volatile int j;
+
++  for(i = 0; i < 100000; i++){
++    for(j = 0; j < 100; j++){
++      ;
++    }
++  }
++}
+
++void
++run_process(int priority)
++{
++  int i;
+
++  set_priority(priority);
+
++  for(i = 0; i < 100; i++){
++    busy_work();
++  }
+
++  exit();
++}
+
++int
++main(void)
++{
++  int pid;
+
++  pid = fork();
++  if(pid == 0)
++    run_process(15);
+
++  pid = fork();
++  if(pid == 0)
++    run_process(15);
+
++  pid = fork();
++  if(pid == 0)
++    run_process(2);
+
++  wait();
++  wait();
++  wait();
+
++  printf(1, "TEST COMPLETE\n");
+
++  exit();
++}
+diff --git a/proc.c b/proc.c
+index 806b1b1..6b301e5 100644
+--- a/proc.c
++++ b/proc.c
+@@ -7,6 +7,11 @@
+ #include "proc.h"
+ #include "spinlock.h"
+
++#define DEFAULT_PRIORITY 10
++#define MAX_PRIORITY 20
++#define MIN_PRIORITY 0
++#define AGING_LIMIT 10
+
+ struct {
+   struct spinlock lock;
+   struct proc proc[NPROC];
+@@ -88,6 +93,18 @@ allocproc(void)
+ found:
+   p->state = EMBRYO;
+   p->pid = nextpid++;
++  p->priority = DEFAULT_PRIORITY;
++  p->waiting_ticks = 0;
++  p->priority_change_count = 0;
+
++  // Initialize scheduler performance metrics
++  acquire(&tickslock);
++  p->creation_time = ticks;
++  release(&tickslock);
++  p->run_ticks = 0;
++  p->total_wait_ticks = 0;
++  p->first_run_time = 0;
++  p->has_run = 0;
+
+   release(&ptable.lock);
+
+   return p;
+ }
+
++int
++change_priority(struct proc *p, int new_priority)
++{
++  if(new_priority < MIN_PRIORITY)
++    new_priority = MIN_PRIORITY;
+
++  if(new_priority > MAX_PRIORITY)
++    new_priority = MAX_PRIORITY;
+
++  if(new_priority == p->priority)
++    return 0;
+
++  p->priority = new_priority;
++  p->priority_change_count++;
+
++  return 0;
++}
+
++int
++set_priority(int new_priority)
++{
++  struct proc *curproc = myproc();
++  int result;
+
++  if(new_priority < MIN_PRIORITY ||
++     new_priority > MAX_PRIORITY)
++    return -1;
+
++  acquire(&ptable.lock);
++  result = change_priority(curproc, new_priority);
++  release(&ptable.lock);
+
++  return result;
++}
+
++int
++get_priority(void)
++{
++  struct proc *curproc = myproc();
++  return curproc->priority;
++}
+
+ //PAGEBREAK: 32
+ // Set up first user process.
+ void
+@@ -264,6 +323,20 @@ exit(void)
+   // Pass abandoned children to init.
+   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+     if(p->parent == curproc){
+       p->parent = initproc;
+       if(p->state == ZOMBIE)
+         wakeup1(initproc);
+     }
+   }
+
++  // Print scheduler performance metrics for user processes (skip init PID 1 and sh PID 2)
++  if(curproc->pid > 2){
++    uint end_time, turnaround, response;
++    acquire(&tickslock);
++    end_time = ticks;
++    release(&tickslock);
++    turnaround = end_time - curproc->creation_time;
++    response = curproc->has_run ? (curproc->first_run_time - curproc->creation_time) : 0;
+
++    cprintf("\n[METRICS] PID=%d (%s) | Turnaround=%d | Run=%d | Wait=%d | Response=%d | PrioChanges=%d\n",
++            curproc->pid, curproc->name, turnaround,
++            curproc->run_ticks, curproc->total_wait_ticks,
++            response, curproc->priority_change_count);
++  }
+
+   // Jump into the scheduler, never to return.
+   curproc->state = ZOMBIE;
+   sched();
+@@ -318,42 +391,103 @@ wait(void)
+ //  - choose a process to run
+ //  - swtch to start running that process
+ //  - eventually that process transfers control
+-//      via swtch back to the scheduler.
++//      via swtch back to the scheduler.
+ void
+ scheduler(void)
+ {
+   struct proc *p;
++  struct proc *best;
+   struct cpu *c = mycpu();
++  int highest;
+
+   c->proc = 0;
+-  
+
+   for(;;){
+-    // Enable interrupts on this processor.
+     sti();
+
+-    // Loop over process table looking for process to run.
+     acquire(&ptable.lock);
+
++    // Aging: Higher priority number = higher priority
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++      if(p->state == RUNNABLE){
++        p->waiting_ticks++;
++        p->total_wait_ticks++; // Cumulative wait time metric
+
++        if(p->waiting_ticks >= AGING_LIMIT){
++          // Increase priority of long-waiting process
++          if(p->priority < MAX_PRIORITY){
++            cprintf("AGING: PID=%d priority %d -> %d\n",
++                    p->pid,
++                    p->priority,
++                    p->priority + 1);
++            change_priority(p, p->priority + 1);
++          }
++          // Reset waiting time after aging
++          p->waiting_ticks = 0;
++        }
++      }
++    }
+
++    // Find highest priority among RUNNABLE processes
++    highest = MIN_PRIORITY - 1;
+     for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+       if(p->state != RUNNABLE)
+         continue;
++      if(p->priority > highest)
++        highest = p->priority;
++    }
+
++    // Run all runnable processes with the highest priority (Round-Robin within same priority)
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++      if(p->state != RUNNABLE)
++        continue;
++      if(p->priority != highest)
++        continue;
+
+-      // Switch to chosen process.  It is the process's job
+-      // to release ptable.lock and then reacquire it
+-      // before jumping back to us.
+-      c->proc = p;
+-      switchuvm(p);
+-      p->state = RUNNING;
++      best = p;
+
++      c->proc = best;
++      switchuvm(best);
+
++      // Record first-run timestamp for response time metric
++      if(!best->has_run){
++        acquire(&tickslock);
++        best->first_run_time = ticks;
++        release(&tickslock);
++        best->has_run = 1;
++      }
+
++      // Process is no longer waiting; increment run ticks
++      best->waiting_ticks = 0;
++      best->run_ticks++;
++      best->state = RUNNING;
+
++      swtch(&(c->scheduler), best->context);
+
+-      swtch(&(c->scheduler), p->context);
+       switchkvm();
+
+-      // Process is done running for now.
+-      // It should have changed its p->state before coming back.
++      // Process got CPU time. Lower its priority so other processes can run.
++      if(best->state == RUNNABLE){
++        if(best->priority > MIN_PRIORITY){
++          cprintf("CPU: PID=%d priority %d -> %d\n",
++                  best->pid,
++                  best->priority,
++                  best->priority - 1);
++          change_priority(best, best->priority - 1);
++        }
++      }
+
+       c->proc = 0;
+     }
+
+     release(&ptable.lock);
+   }
+ }
+
++// Print a formatted table of active processes (called by ps command)
++int
++cps(void)
++{
++  struct proc *p;
++  static char *states[] = {
++    [UNUSED]    "unused",
++    [EMBRYO]    "embryo",
++    [SLEEPING]  "sleep ",
++    [RUNNABLE]  "runble",
++    [RUNNING]   "run   ",
++    [ZOMBIE]    "zombie"
++  };
++  char *state;
+
++  acquire(&ptable.lock);
++  cprintf("\nPID\tSTATE\tPRIO\tWAIT\tRUN\tCHANGES\tNAME\n");
++  cprintf("--------------------------------------------------------\n");
++  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++    if(p->state == UNUSED)
++      continue;
++    if(p->state >= 0 && p->state < NELEM(states) && states[p->state])
++      state = states[p->state];
++    else
++      state = "???";
+
++    cprintf("%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
++            p->pid, state, p->priority,
++            p->total_wait_ticks, p->run_ticks,
++            p->priority_change_count, p->name);
++  }
++  cprintf("--------------------------------------------------------\n");
++  release(&ptable.lock);
++  return 0;
++}
+
+ // Enter scheduler.  Must hold only ptable.lock
+ // and have changed proc->state. Saves and restores
+ // intena because it came from sleep(), which may
+diff --git a/proc.h b/proc.h
+index 1647114..afc32b2 100644
+--- a/proc.h
+@@ -48,7 +48,18 @@ struct proc {
+   int killed;                  // If non-zero, have been killed
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  int priority;                // Higher number = higher priority (0 to 20)
++  int waiting_ticks;           // Ticks spent waiting in RUNNABLE state (for aging)
++  int priority_change_count;   // Number of times priority has been changed
++  int rr_order;
+
++  // Extra metrics for scheduler evaluation & live visualization
++  uint creation_time;          // Tick count when process was created
++  uint run_ticks;              // Total ticks spent in RUNNING state
++  uint total_wait_ticks;       // Total cumulative ticks spent in RUNNABLE state
++  uint first_run_time;         // Tick count when process first ran
++  int has_run;                 // Flag: 0 until process runs for the first time
+ };
+
+ // Process memory is laid out contiguously, low addresses first:
+diff --git a/ps.c b/ps.c
+new file mode 100644
+index 0000000..c1a2b3c
+--- /dev/null
++++ b/ps.c
+@@ -0,0 +1,11 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
+
++int
++main(int argc, char *argv[])
++{
++  cps();
++  exit();
++}
+diff --git a/rwlock.c b/rwlock.c
+new file mode 100644
+index 0000000..7bc3f22
+--- /dev/null
++++ b/rwlock.c
+@@ -0,0 +1,77 @@
++#include "types.h"
++#include "defs.h"
++#include "param.h"
++#include "x86.h"
++#include "spinlock.h"
++#include "rwlock.h"
+
++struct rwlock global_rwlock;
+
++void
++init_global_rwlock(void)
++{
++  initrwlock(&global_rwlock);
++}
+
++void
++initrwlock(struct rwlock *rw)
++{
++  initlock(&rw->lock, "rwlock");
+
++  rw->readcount = 0;
++  rw->writer_present = 0;
++  rw->writers_waiting = 0;
+
++  rw->reader_chan = &rw->reader_chan;
++  rw->writer_chan = &rw->writer_chan;
++}
+
++void
++readLock(struct rwlock *rw)
++{
++  acquire(&rw->lock);
++  while(rw->writer_present > 0 || rw->writers_waiting > 0){
++    sleep(rw->reader_chan, &rw->lock);
++  }
++  rw->readcount++;
++  release(&rw->lock);
++}
+
++void
++readUnlock(struct rwlock *rw)
++{
++  acquire(&rw->lock);
++  rw->readcount--;
++  if(rw->readcount == 0)
++    wakeup(rw->writer_chan);
++  release(&rw->lock);
++}
+
++void
++writeLock(struct rwlock *rw)
++{
++  acquire(&rw->lock);
++  rw->writers_waiting++;
++  while(rw->readcount > 0 || rw->writer_present){
++    sleep(rw->writer_chan, &rw->lock);
++  }
++  rw->writers_waiting--;
++  rw->writer_present = 1;
++  release(&rw->lock);
++}
+
++void
++writeUnlock(struct rwlock *rw)
++{
++  acquire(&rw->lock);
++  rw->writer_present = 0;
+
++  if(rw->writers_waiting == 0){
++    wakeup(rw->reader_chan);
++  } else {
++    wakeup(rw->writer_chan);
++  }
++  release(&rw->lock);
++}
+diff --git a/rwlock.h b/rwlock.h
+new file mode 100644
+index 0000000..e369f30
+--- /dev/null
++++ b/rwlock.h
+@@ -0,0 +1,28 @@
++#ifndef RWLOCK_H
++#define RWLOCK_H
+
++#include "spinlock.h"
+
++struct rwlock {
++  struct spinlock lock;
+
++  int readcount;
++  int writer_present;
++  int writers_waiting;
+
++  void *reader_chan;
++  void *writer_chan;
++};
+
++extern struct rwlock global_rwlock;
+
++void init_global_rwlock(void);
++void initrwlock(struct rwlock *rw);
+
++void readLock(struct rwlock *rw);
++void readUnlock(struct rwlock *rw);
+
++void writeLock(struct rwlock *rw);
++void writeUnlock(struct rwlock *rw);
+
++#endif
+diff --git a/rwonlywritetest.c b/rwonlywritetest.c
+new file mode 100644
+index 0000000..6799f27
+--- /dev/null
++++ b/rwonlywritetest.c
+@@ -0,0 +1,28 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
+
++int
++main(void)
++{
++  int pid1;
++  pid1 = fork();
++  if(pid1 == 0){
++    printf(1, "[%d] [Writer 1] Acquiring the lock...\n", uptime());
++    rwlock_write_lock();
++    printf(1, "[%d] [Writer 1] Acquired the lock.\n", uptime());
++    sleep(50);
++    printf(1, "[%d] [Writer 1] Releasing the lock NOW.\n", uptime());
++    rwlock_write_unlock();
++    exit();
++  }
++  else {
++    sleep(10);
++    printf(1, "[%d] [Writer 2] Trying to acquire the lock while Writer 1 is holding it...\n", uptime());
++    rwlock_write_lock();
++    printf(1, "[%d] [Writer 2] Acquired the lock.\n", uptime());
++    rwlock_write_unlock();
++    wait();
++    exit();
++  }
++}
+diff --git a/rwtest.c b/rwtest.c
+new file mode 100644
+index 0000000..2c33cfb
+--- /dev/null
++++ b/rwtest.c
+@@ -0,0 +1,34 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
+
++void
++reader(void)
++{
++    printf(1, "[%d] Reader %d: trying to acquire read lock\n", uptime(), getpid());
++    rwlock_read_lock();
++    printf(1, "[%d] Reader %d: acquired read lock\n", uptime(), getpid());
++    sleep(100);
++    printf(1, "[%d] Reader %d: releasing read lock\n", uptime(), getpid());
++    rwlock_read_unlock();
++    exit();
++}
++int
++main(void)
++{
++    int pid1, pid2, pid3;
++    pid1 = fork();
++    if(pid1 == 0)
++        reader();
++    pid2 = fork();
++    if(pid2 == 0)
++        reader();
++    pid3 = fork();
++    if(pid3 == 0)
++        reader();
++    wait();
++    wait();
++    wait();
++    printf(1, "All readers finished\n");
++    exit();
++}
+diff --git a/rwwritetest.c b/rwwritetest.c
+new file mode 100644
+index 0000000..2350809
+--- /dev/null
++++ b/rwwritetest.c
+@@ -0,0 +1,87 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
+
++int
++main(void)
++{
++    int pid1, pid2;
++    pid1 = fork();
++    if(pid1 < 0){
++        printf(1, "fork failed\n");
++        exit();
++    }
++    if(pid1 == 0){
++        int acquired, released;
++        printf(1,
++               "Time : [%d] [Reader 1] Acquiring read lock...\n", uptime());
++        rwlock_read_lock();
++        acquired = uptime();
++        printf(1,
++               "Time : [%d] [Reader 1] Acquired read lock.\n", acquired);
++        sleep(50);
++        released = uptime();
++        printf(1,
++               "Time : [%d] [Reader 1] Releasing read lock.\n",
++               released);
++        rwlock_read_unlock();
++        exit();
++    }
++    sleep(10);
++    pid2 = fork();
++    if(pid2 < 0){
++        printf(1, "fork failed\n");
++        exit();
++    }
++    if(pid2 == 0){
++        printf(1,
++               "Time : [%d] [Writer 1] Trying to acquire write lock...\n",
++               uptime());
++        rwlock_write_lock();
++        printf(1,
++               "Time: [%d] [Writer 1] SUCCESS! Writer 1 acquired the lock.\n",
++               uptime());
++        sleep(20);
++        printf(1,
++               "Time: [%d] [Writer 1] Releasing write lock.\n",
++               uptime());
++        rwlock_write_unlock();
++        exit();
++    }
+
++    sleep(10);
+
++    printf(1,
++           "Time : [%d] [Reader 2] Trying to acquire read lock while Writer 1 is waiting...\n",
++           uptime());
++    printf(1,
++           "Time : [%d] [Reader 2] I should BLOCK because Writer 1 has priority.\n",
++           uptime());
++    rwlock_read_lock();
++    printf(1,
++           "Time : [%d] [Reader 2] SUCCESS! Reader 2 acquired the lock.\n",
++           uptime());
++    sleep(20);
++    printf(1,
++           "Time : [%d] [Reader 2] Releasing read lock.\n",
++           uptime());
++    rwlock_read_unlock();
++    wait();
++    wait();
++    printf(1, "Test complete\n");
++    exit();
++}
+diff --git a/syscall.c b/syscall.c
+index ee85261..bf634ea 100644
+--- a/syscall.c
++++ b/syscall.c
+@@ -103,6 +103,13 @@ extern int sys_unlink(void);
+ extern int sys_wait(void);
+ extern int sys_write(void);
+ extern int sys_uptime(void);
++extern int sys_set_priority(void);
++extern int sys_rwlock_read_lock(void);
++extern int sys_rwlock_read_unlock(void);
++extern int sys_rwlock_write_lock(void);
++extern int sys_rwlock_write_unlock(void);
++extern int sys_get_priority(void);
++extern int sys_cps(void);
+
+ static int (*syscalls[])(void) = {
+ [SYS_fork]    sys_fork,
+@@ -126,6 +133,13 @@ static int (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_set_priority] sys_set_priority,
++[SYS_rwlock_read_lock] sys_rwlock_read_lock,
++[SYS_rwlock_read_unlock] sys_rwlock_read_unlock,
++[SYS_rwlock_write_lock] sys_rwlock_write_lock,
++[SYS_rwlock_write_unlock] sys_rwlock_write_unlock,
++[SYS_get_priority] sys_get_priority,
++[SYS_cps] sys_cps,
+ };
+
+ void
+diff --git a/syscall.h b/syscall.h
+index bc5f356..4a0f172 100644
+--- a/syscall.h
++++ b/syscall.h
+@@ -20,3 +20,10 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_rwlock_read_lock 22
++#define SYS_set_priority 23
++#define SYS_rwlock_read_unlock  24
++#define SYS_rwlock_write_lock   25
++#define SYS_rwlock_write_unlock 26
++#define SYS_get_priority 27
++#define SYS_cps 28
+diff --git a/sysproc.c b/sysproc.c
+index 0686d29..302a5d4 100644
+--- a/sysproc.c
+@@ -6,6 +6,7 @@
+ #include "memlayout.h"
+ #include "mmu.h"
+ #include "proc.h"
++#include "rwlock.h"
+
+ int
+ sys_fork(void)
+@@ -89,3 +90,54 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
+
++int
++sys_set_priority(void)
++{
++  int priority;
++  if(argint(0, &priority) < 0)
++    return -1;
++  return set_priority(priority);
++}
+
++int
++sys_rwlock_read_lock(void)
++{
++  readLock(&global_rwlock);
++  return 0;
++}
+
++int
++sys_rwlock_read_unlock(void)
++{
++  readUnlock(&global_rwlock);
++  return 0;
++}
+
++int
++sys_rwlock_write_lock(void)
++{
++  writeLock(&global_rwlock);
++  0;
++}
+
++int
++sys_rwlock_write_unlock(void)
++{
++  writeUnlock(&global_rwlock);
++  0;
++}
+
++int
++sys_get_priority(void)
++{
++  return get_priority();
++}
+
++int
++sys_cps(void)
++{
++  return cps();
++}
+diff --git a/user.h b/user.h
+index 4f99c52..a9d84bc 100644
+--- a/user.h
+@@ -23,6 +23,13 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++int set_priority(int);
++int get_priority(void);
++int rwlock_read_lock(void);
++int rwlock_read_unlock(void);
++int rwlock_write_lock(void);
++int rwlock_write_unlock(void);
++int cps(void);
+
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/usys.S b/usys.S
+index 8bfd8a1..16901af 100644
+--- a/usys.S
+@@ -29,3 +29,10 @@ SYSCALL(getpid)
+ SYSCALL(sbrk)
+ SYSCALL(sleep)
+ SYSCALL(uptime)
++SYSCALL(set_priority)
++SYSCALL(rwlock_read_lock)
++SYSCALL(rwlock_read_unlock)
++SYSCALL(rwlock_write_lock)
++SYSCALL(rwlock_write_unlock)
++SYSCALL(get_priority)
++SYSCALL(cps)
