@@ -800,14 +800,14 @@ index 0686d29..302a5d4 100644
 +sys_rwlock_write_lock(void)
 +{
 +  writeLock(&global_rwlock);
-+  0;
++  return 0;
 +}
 
 +int
 +sys_rwlock_write_unlock(void)
 +{
 +  writeUnlock(&global_rwlock);
-+  0;
++  return 0;
 +}
 
 +int
