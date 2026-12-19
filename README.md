@@ -91,11 +91,3 @@ rwonlywritetest
 `rwlock.h`, `rwlock.c`, `prioritytest.c`, `rwtest.c`, `rwwritetest.c`, `rwonlywritetest.c`, `ps.c`
 
 ---
-
-## Video Demo (2.5 minutes)
-
-- 0:00–0:30: Project overview
-- 0:30–0:50: Boot with `make qemu-nox`, run `ps`
-- 0:50–1:35: Run `prioritytest` (aging, CPU decay, `[METRICS]`)
-- 1:35–2:15: Run `rwtest`, `rwwritetest`, `rwonlywritetest`
-- 2:15–2:30: GitHub repository and wrap-up
