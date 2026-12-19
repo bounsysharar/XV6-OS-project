@@ -60,13 +60,14 @@ index 82fb982..262b198 100644
 +int             set_priority(int);
 +int             change_priority(struct proc *p, int new_priority);
 +int             get_priority(void);
-+int             cps(void);
++int             cps(int);
  void            procdump(void);
  void            scheduler(void) __attribute__((noreturn));
  void            sched(void);
 diff --git a/main.c b/main.c
 index 9924e64..d2a1467 100644
 --- a/main.c
++++ b/main.c
 @@ -5,6 +5,7 @@
  #include "mmu.h"
  #include "proc.h"
@@ -367,7 +368,7 @@ index 806b1b1..6b301e5 100644
 
 +// Print a formatted table of active processes (called by ps command)
 +int
-+cps(void)
++cps(int verbose)
 +{
 +  struct proc *p;
 +  static char *states[] = {
@@ -381,8 +382,13 @@ index 806b1b1..6b301e5 100644
 +  char *state;
 
 +  acquire(&ptable.lock);
-+  cprintf("\nPID\tSTATE\tPRIO\tWAIT\tRUN\tCHANGES\tNAME\n");
-+  cprintf("--------------------------------------------------------\n");
++  if (verbose) {
++    cprintf("\nPID\tPPID\tSTATE\tPRIO\tSIZE\tWAIT\tRUN\tCHANGES\tNAME\n");
++    cprintf("--------------------------------------------------------------------------------\n");
++  } else {
++    cprintf("\nPID\tSTATE\tPRIO\tWAIT\tRUN\tCHANGES\tNAME\n");
++    cprintf("--------------------------------------------------------\n");
++  }
 +  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
 +    if(p->state == UNUSED)
 +      continue;
@@ -390,11 +396,18 @@ index 806b1b1..6b301e5 100644
 +      state = states[p->state];
 +    else
 +      state = "???";
-
-+    cprintf("%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
-+            p->pid, state, p->priority,
-+            p->total_wait_ticks, p->run_ticks,
-+            p->priority_change_count, p->name);
++
++    if (verbose) {
++      cprintf("%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
++              p->pid, p->ppid, state, p->priority,
++              p->sz, p->total_wait_ticks, p->run_ticks,
++              p->priority_change_count, p->name);
++    } else {
++      cprintf("%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
++              p->pid, state, p->priority,
++              p->total_wait_ticks, p->run_ticks,
++              p->priority_change_count, p->name);
++    }
 +  }
 +  cprintf("--------------------------------------------------------\n");
 +  release(&ptable.lock);
@@ -407,6 +420,7 @@ index 806b1b1..6b301e5 100644
 diff --git a/proc.h b/proc.h
 index 1647114..afc32b2 100644
 --- a/proc.h
++++ b/proc.h
 @@ -48,7 +48,18 @@ struct proc {
    int killed;                  // If non-zero, have been killed
    struct file *ofile[NOFILE];  // Open files
@@ -760,6 +774,7 @@ index bc5f356..4a0f172 100644
 diff --git a/sysproc.c b/sysproc.c
 index 0686d29..302a5d4 100644
 --- a/sysproc.c
++++ b/sysproc.c
 @@ -6,6 +6,7 @@
  #include "memlayout.h"
  #include "mmu.h"
@@ -819,11 +834,12 @@ index 0686d29..302a5d4 100644
 +int
 +sys_cps(void)
 +{
-+  return cps();
++  return cps(0);
 +}
 diff --git a/user.h b/user.h
 index 4f99c52..a9d84bc 100644
 --- a/user.h
++++ b/user.h
 @@ -23,6 +23,13 @@ int getpid(void);
  char* sbrk(int);
  int sleep(int);
@@ -834,13 +850,14 @@ index 4f99c52..a9d84bc 100644
 +int rwlock_read_unlock(void);
 +int rwlock_write_lock(void);
 +int rwlock_write_unlock(void);
-+int cps(void);
++int cps(int);
 
  // ulib.c
  int stat(const char*, struct stat*);
 diff --git a/usys.S b/usys.S
 index 8bfd8a1..16901af 100644
 --- a/usys.S
++++ b/usys.S
 @@ -29,3 +29,10 @@ SYSCALL(getpid)
  SYSCALL(sbrk)
  SYSCALL(sleep)
@@ -852,3 +869,260 @@ index 8bfd8a1..16901af 100644
 +SYSCALL(rwlock_write_unlock)
 +SYSCALL(get_priority)
 +SYSCALL(cps)
+diff --git a/proc.h b/proc.h
+index afc32b2..2a3b4c5 100644
+--- a/proc.h
++++ b/proc.h
+@@ -55,6 +55,12 @@ struct proc {
+   uint first_run_time;         // Tick count when process first ran
+   int has_run;                 // Flag: 0 until process runs for the first time
++  int ppid;                    // Parent process ID
++  uint sz;                     // Process memory size (bytes)
++  uint last_run_time;          // Tick count of last scheduler dispatch
+ };
+ 
+ // Process memory is laid out contiguously, low addresses first:
+diff --git a/proc.c b/proc.c
+index 6b301e5..3c4d5e6 100644
+--- a/proc.c
++++ b/proc.c
+@@ -93,6 +93,8 @@ allocproc(void)
+   p->first_run_time = 0;
+   p->has_run = 0;
++  p->ppid = 0;
++  p->sz = 0;
+ 
+   release(&ptable.lock);
+ 
+@@ -132,6 +134,12 @@ found:
+   return p;
+ }
+ 
++void
++set_proc_sz(struct proc *p, uint size)
++{
++  p->sz = size;
++}
++
+ int
+ change_priority(struct proc *p, int new_priority)
+ {
+@@ -323,6 +331,11 @@ exit(void)
+   if(curproc->pid > 2){
+     uint end_time, turnaround, response;
+     acquire(&tickslock);
++    curproc->last_run_time = ticks;
+     end_time = ticks;
+     release(&tickslock);
+     turnaround = end_time - curproc->creation_time;
+@@ -391,6 +404,9 @@ scheduler(void)
+     // Run all runnable processes with the highest priority (Round-Robin within same priority)
+     for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+       if(p->state != RUNNABLE)
+         continue;
+       if(p->priority != highest)
+         continue;
++      p->last_run_time = ticks;
++      if(p->ppid == 0 && p->pid > 2)
++        p->ppid = 1;  // default parent is init
+ 
+       best = p;
+diff --git a/ps.c b/ps.c
+index c1a2b3c..4d5e6f7 100644
+--- a/ps.c
++++ b/ps.c
+@@ -1,11 +1,25 @@
+ #include "types.h"
+ #include "stat.h"
+ #include "user.h"
+ 
+ int
+ main(int argc, char *argv[])
+ {
+-  cps();
++  cps(1);  // verbose: show PPID and SIZE
+   exit();
+ }
+diff --git a/proc.c b/proc.c
+index 3c4d5e6..5e6f7a8 100644
+--- a/proc.c
++++ b/proc.c
+@@ -428,7 +428,7 @@ scheduler(void)
+ // Print a formatted table of active processes (called by ps command)
+-int
++cps(int verbose)
+ {
+   struct proc *p;
+   static char *states[] = {
+@@ -437,14 +437,18 @@ cps(void)
+   char *state;
+ 
+   acquire(&ptable.lock);
+-  cprintf("\nPID\tSTATE\tPRIO\tWAIT\tRUN\tCHANGES\tNAME\n");
+-  cprintf("--------------------------------------------------------\n");
++  if (verbose) {
++    cprintf("\nPID\tPPID\tSTATE\tPRIO\tSIZE\tWAIT\tRUN\tCHANGES\tNAME\n");
++    cprintf("--------------------------------------------------------------------------------\n");
++  } else {
++    cprintf("\nPID\tSTATE\tPRIO\tWAIT\tRUN\tCHANGES\tNAME\n");
++    cprintf("--------------------------------------------------------\n");
++  }
+   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+     if(p->state == UNUSED)
+       continue;
+@@ -455,9 +459,15 @@ cps(void)
+     else
+       state = "???";
+ 
+-    cprintf("%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
++    if (verbose) {
++      cprintf("%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n",
++              p->pid, p->ppid, state, p->priority,
++              p->sz, p->total_wait_ticks, p->run_ticks,
++              p->priority_change_count, p->name);
++    } else {
++      cprintf("%d\t%s\t%d\t%d\t%d\t%d\t%s\n",
+              p->pid, state, p->priority,
+              p->total_wait_ticks, p->run_ticks,
+              p->priority_change_count, p->name);
+     }
+   }
+   cprintf("--------------------------------------------------------\n");
+   release(&ptable.lock);
+   return 0;
+ }
+diff --git a/top.c b/top.c
+new file mode 100644
+index 0000000..6f7a8b9 100644
+--- /dev/null
++++ b/top.c
+@@ -0,0 +1,32 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
++
++int
++main(int argc, char *argv[])
++{
++  int i;
++  int refresh = 2;
++
++  (void)argc;
++  (void)argv;
++
++  for(i = 0; i < 20; i++){
++    cps(1);  // verbose mode
++    sleep(refresh);
++    cprintf("\n--- refresh %d ---\n", i+1);
++  }
++
++  printf(1, "top: done\n");
++  exit();
++}
+diff --git a/prioritiestress.c b/prioritiestress.c
+new file mode 100644
+index 0000000..7a8b9c0 100644
+--- /dev/null
++++ b/prioritiestress.c
+@@ -0,0 +1,52 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
++
++void
++busy_work(void)
++{
++  volatile int i, j;
++  for(i = 0; i < 50000; i++)
++    for(j = 0; j < 50; j++)
++      ;
++}
++
++int
++main(void)
++{
++  int pid, prio;
++  int i;
++
++  printf(1, "Priority stress: spawning 6 processes at varying priorities\n");
++  for(i = 0; i < 6; i++){
++    pid = fork();
++    if(pid == 0){
++      prio = (i % 3) * 5 + 5;  // priorities: 5, 10, 15, 5, 10, 15
++      set_priority(prio);
++      printf(1, "  [PID=%d] started with priority %d\n", getpid(), prio);
++      for(int k = 0; k < 50; k++)
++        busy_work();
++      printf(1, "  [PID=%d] done\n", getpid());
++      exit();
++    }
++  }
++  for(i = 0; i < 6; i++)
++    wait();
++  printf(1, "Priority stress complete\n");
++  exit();
++}
+diff --git a/rwstress.c b/rwstress.c
+new file mode 100644
+index 0000000..8b9c0d1 100644
+--- /dev/null
++++ b/rwstress.c
+@@ -0,0 +1,48 @@
++#include "types.h"
++#include "stat.h"
++#include "user.h"
++
++void
++reader(int id)
++{
++  int i;
++  for(i = 0; i < 3; i++){
++    rwlock_read_lock();
++    printf(1, "  [Reader %d] hold %d\n", id, i);
++    sleep(5);
++    rwlock_read_unlock();
++  }
++  exit();
++}
++
++void
++writer(int id)
++{
++  int i;
++  for(i = 0; i < 2; i++){
++    rwlock_write_lock();
++    printf(1, "  [Writer %d] hold %d\n", id, i);
++    sleep(10);
++    rwlock_write_unlock();
++  }
++  exit();
++}
++
++int
++main(void)
++{
++  int i;
++  printf(1, "RW stress: 3 readers + 2 writers\n");
++  for(i = 0; i < 3; i++){
++    if(fork() == 0) reader(i);
++  }
++  for(i = 0; i < 2; i++){
++    if(fork() == 0) writer(i);
++  }
++  for(i = 0; i < 5; i++)
++    wait();
++  printf(1, "RW stress complete\n");
++  exit();
++}
+diff --git a/Makefile b/Makefile
+index 871c1d2..9c0d1e2 100644
+--- a/Makefile
++++ b/Makefile
+@@ -188,6 +188,8 @@ UPROGS=\
+ 	_rwonlywritetest\
+ 	_ps\
++	_top\
++	_prioritiestress\
++	_rwstress\
+ fs.img: mkfs README $(UPROGS)
+ 	./mkfs fs.img README $(UPROGS)
